@@ -1,33 +1,16 @@
 import fontkit from "@pdf-lib/fontkit";
-import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
-import { Document, Packer, Paragraph, TextRun, HeadingLevel, AlignmentType, convertInchesToTwip, ImageRun } from "docx";
-import type { ArticleData, ExportFormat } from "../types/index";
-import { articleToMarkdown, articleToPlainText } from "./extractor";
-import { t } from "./i18n";
-
-interface ExportPayload {
-  format: ExportFormat;
-  blob: Blob;
-  fileName: string;
-}
-
-interface BuildExportOptions {
-  baseFileName: string;
-  signal?: AbortSignal;
-  warnings?: string[];
-}
-
-const DOCX_FONT_FAMILY = "Arial Unicode MS";
-const DOCX_CODE_FONT_FAMILY = "Menlo";
-const PDF_UNICODE_FONT_PATH = "assets/fonts/ArialUnicode.ttf";
+import { PDFDocument, rgb } from "pdf-lib";
+import {
+  Document,
+  Packer,
+  Paragraph,
+  TextRun,
+  HeadingLevel,
+  ImageRun,
+} from "docx";
+const PDF_UNICODE_FONT_PATH = "assets/fonts/Han.ttf";
 
 let pdfUnicodeFontBytesPromise: Promise<Uint8Array> | null = null;
-
-function getTextContentPreservingBreaks(element: HTMLElement): string {
-  const clone = element.cloneNode(true) as HTMLElement;
-  clone.querySelectorAll("br").forEach(br => br.replaceWith("\n"));
-  return (clone.textContent ?? "").replace(/\r\n?/g, "\n").trim();
-}
 
 async function loadPdfUnicodeFontBytes(): Promise<Uint8Array> {
   if (!pdfUnicodeFontBytesPromise) {
@@ -38,7 +21,7 @@ async function loadPdfUnicodeFontBytes(): Promise<Uint8Array> {
         throw new Error(`Failed to load bundled PDF font: ${response.status}`);
       }
       return new Uint8Array(await response.arrayBuffer());
-    })().catch(error => {
+    })().catch((error) => {
       pdfUnicodeFontBytesPromise = null;
       throw error;
     });
@@ -47,39 +30,11 @@ async function loadPdfUnicodeFontBytes(): Promise<Uint8Array> {
   return pdfUnicodeFontBytesPromise;
 }
 
-export function releaseExportResources() {
-  pdfUnicodeFontBytesPromise = null;
-}
-
-async function fetchImage(url: string, options: BuildExportOptions): Promise<Response> {
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  options.signal?.addEventListener("abort", abort, { once: true });
-  if (options.signal?.aborted) controller.abort();
-  const timer = setTimeout(abort, 10000);
-  try {
-    const response = await fetch(url, { signal: controller.signal });
-    if (!response.ok) throw new Error(`IMAGE_HTTP_${response.status}`);
-    const reader = response.body?.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    if (reader) {
-      while (true) {
-        const next = await reader.read();
-        if (next.done) break;
-        size += next.value.byteLength;
-        if (size > 20 * 1024 * 1024) { await reader.cancel(); throw new Error("IMAGE_TOO_LARGE"); }
-        chunks.push(next.value);
-      }
-    }
-    return new Response(new Blob(chunks as BlobPart[]), { headers: response.headers });
-  } finally {
-    clearTimeout(timer);
-    options.signal?.removeEventListener("abort", abort);
-  }
-}
-
-function tokenizeForLineWrap(text: string, measureWidth: (value: string) => number, maxWidth: number): string[] {
+function tokenizeForLineWrap(
+  text: string,
+  measureWidth: (value: string) => number,
+  maxWidth: number,
+): string[] {
   const chunks = text.split(/(\s+)/).filter(Boolean);
   const tokens: string[] = [];
 
@@ -100,7 +55,11 @@ function tokenizeForLineWrap(text: string, measureWidth: (value: string) => numb
   return tokens;
 }
 
-function wrapTextIntoLines(text: string, measureWidth: (value: string) => number, maxWidth: number): string[] {
+function wrapTextIntoLines(
+  text: string,
+  measureWidth: (value: string) => number,
+  maxWidth: number,
+): string[] {
   const rawLines = text.replace(/\r\n?/g, "\n").split("\n");
   const lines: string[] = [];
 
@@ -136,564 +95,208 @@ function wrapTextIntoLines(text: string, measureWidth: (value: string) => number
   return lines;
 }
 
-export async function buildExportPayloads(
-  article: ArticleData,
-  formats: ExportFormat[],
-  options: BuildExportOptions
-): Promise<ExportPayload[]> {
-  const payloads: ExportPayload[] = [];
-  const uniqueFormats = Array.from(new Set(formats));
+import JSZip from "jszip";
+import Turndown from "turndown";
+import { gfm } from "turndown-plugin-gfm";
 
-  for (const format of uniqueFormats) {
-    switch (format) {
-      case "markdown":
-        payloads.push({
-          format,
-          fileName: `${options.baseFileName}.md`,
-          blob: new Blob([
-            articleToMarkdown(article)
-          ], { type: "text/markdown;charset=utf-8" })
-        });
-        break;
-      case "text":
-        payloads.push({
-          format,
-          fileName: `${options.baseFileName}.txt`,
-          blob: new Blob([articleToPlainText(article)], {
-            type: "text/plain;charset=utf-8"
-          })
-        });
-        break;
-      case "word": {
-        const docxBlob = await buildDocx(article, options);
-        payloads.push({
-          format,
-          fileName: `${options.baseFileName}.docx`,
-          blob: docxBlob
-        });
-        break;
-      }
-      case "pdf": {
-        const pdfBlob = await buildPdf(article, options);
-        payloads.push({
-          format,
-          fileName: `${options.baseFileName}.pdf`,
-          blob: pdfBlob
-        });
-        break;
-      }
-      default:
-        console.warn("Unsupported format", format);
-    }
+function blocks(root: HTMLElement) {
+  const result: { text: string; level: number; img?: HTMLImageElement }[] = [];
+  let line = "",
+    level = 0;
+  function flush() {
+    if (line.trim()) result.push({ text: line.trim(), level });
+    line = "";
   }
-
-  return payloads;
-}
-
-async function buildDocx(article: ArticleData, options: BuildExportOptions): Promise<Blob> {
-  // 创建文档
-  const doc = new Document({
-    sections: [{
-      properties: {
-        page: {
-          margin: {
-            top: convertInchesToTwip(1), // 2.54cm
-            bottom: convertInchesToTwip(0.8), // 2cm  
-            left: convertInchesToTwip(0.8), // 2cm
-            right: convertInchesToTwip(0.8), // 2cm
-          },
-        },
-      },
-      children: await parseContentToDocx(article, options),
-    }],
-  });
-
-  // 生成DOCX文件 - 使用浏览器兼容的方式
-  const buffer = await Packer.toBlob(doc);
-  return buffer;
-}
-
-async function parseContentToDocx(article: ArticleData, options: BuildExportOptions): Promise<Paragraph[]> {
-  const paragraphs: Paragraph[] = [];
-  
-  // 添加标题
-  paragraphs.push(
-    new Paragraph({
-      children: [
-        new TextRun({
-          text: article.title,
-          bold: true,
-          size: 32, // 16pt (size is in half-points)
-          font: DOCX_FONT_FAMILY,
-        }),
-      ],
-      heading: HeadingLevel.TITLE,
-      alignment: AlignmentType.CENTER,
-      spacing: {
-        after: 480, // 24pt after
-      },
-    })
-  );
-
-  // 添加作者信息（如果有）
-  if (article.byline) {
-    paragraphs.push(
-      new Paragraph({
-        children: [
-          new TextRun({
-            text: t("exportAuthorLine", article.byline),
-            italics: true,
-            size: 22, // 11pt
-            font: DOCX_FONT_FAMILY,
-          }),
-        ],
-        alignment: AlignmentType.CENTER,
-        spacing: {
-          after: 240, // 12pt after
-        },
-      })
-    );
-  }
-
-  // 解析HTML内容
-  const tempDiv = document.createElement('div');
-  tempDiv.innerHTML = article.contentHtml;
-  
-  // 遍历DOM节点并转换为Word段落
-  const processNode = async (node: Node): Promise<void> => {
-    if (options.signal?.aborted) throw new Error("CANCELLED");
-    if (node.nodeType === Node.TEXT_NODE) {
-      const text = node.textContent?.trim();
-      if (text) {
-        paragraphs.push(
-          new Paragraph({
-            children: [
-              new TextRun({
-                text: text,
-                size: 24, // 12pt
-                font: DOCX_FONT_FAMILY,
-              }),
-            ],
-            spacing: {
-              before: 120, // 6pt before
-              after: 120,  // 6pt after
-              line: 360,   // 1.5 line spacing (240 = single, 360 = 1.5, 480 = double)
-            },
-            indent: {
-              firstLine: convertInchesToTwip(0.5), // 首行缩进0.5英寸
-            },
-          })
-        );
-      }
-    } else if (node.nodeType === Node.ELEMENT_NODE) {
-      const element = node as Element;
-      
-      switch (element.tagName.toLowerCase()) {
-        case 'h1':
-        case 'h2':
-        case 'h3':
-        case 'h4':
-        case 'h5':
-        case 'h6':
-          const headingLevel = parseInt(element.tagName.slice(1)) as 1 | 2 | 3 | 4 | 5 | 6;
-          const headingSize = Math.max(28 - (headingLevel - 1) * 2, 24); // 从14pt递减到12pt
-          paragraphs.push(
-            new Paragraph({
-              children: [
-                new TextRun({
-                  text: element.textContent || '',
-                  bold: true,
-                  size: headingSize,
-                  font: DOCX_FONT_FAMILY,
-                }),
-              ],
-              heading: headingLevel <= 3 ? [HeadingLevel.HEADING_1, HeadingLevel.HEADING_2, HeadingLevel.HEADING_3][headingLevel - 1] : undefined,
-              spacing: {
-                before: 240, // 12pt before
-                after: 120,  // 6pt after
-              },
-            })
-          );
-          break;
-          
-        case 'p':
-          const pText = element.textContent?.trim();
-          if (pText) {
-            paragraphs.push(
-              new Paragraph({
-                children: [
-                  new TextRun({
-                    text: pText,
-                    size: 24, // 12pt
-                    font: DOCX_FONT_FAMILY,
-                  }),
-                ],
-                spacing: {
-                  before: 120, // 6pt before
-                  after: 120,  // 6pt after
-                  line: 360,   // 1.5 line spacing
-                },
-                indent: {
-                  firstLine: convertInchesToTwip(0.5), // 首行缩进
-                },
-              })
-            );
-          }
-          break;
-
-        case 'pre':
-          const codeText = getTextContentPreservingBreaks(element as HTMLElement);
-          if (codeText) {
-            for (const line of codeText.split("\n")) {
-              paragraphs.push(
-                new Paragraph({
-                  children: [
-                    new TextRun({
-                      text: line || " ",
-                      size: 20,
-                      font: DOCX_CODE_FONT_FAMILY,
-                    }),
-                  ],
-                  spacing: {
-                    before: 40,
-                    after: 40,
-                    line: 300,
-                  },
-                  indent: {
-                    left: convertInchesToTwip(0.3),
-                    right: convertInchesToTwip(0.1),
-                  },
-                })
-              );
-            }
-          }
-          break;
-          
-        case 'img':
-          const imgElement = element as HTMLImageElement;
-          const imgSrc = imgElement.src;
-          
-          try {
-            // 尝试下载并嵌入图片
-            const response = await fetchImage(imgSrc, options);
-            if (response.ok) {
-              const arrayBuffer = await response.arrayBuffer();
-              const uint8Array = new Uint8Array(arrayBuffer);
-              
-              // 获取图片类型
-              const contentType = response.headers.get('content-type') || '';
-              let imageType = 'jpg'; // 默认
-              if (contentType.includes('png')) {
-                imageType = 'png';
-              } else if (contentType.includes('gif')) {
-                imageType = 'gif';
-              }
-              
-              // 嵌入图片
-              paragraphs.push(
-                new Paragraph({
-                  children: [
-                    new ImageRun({
-                      data: uint8Array,
-                      transformation: {
-                        width: 400, // 限制宽度
-                        height: 300, // 限制高度
-                      },
-                      type: imageType as "jpg" | "png" | "gif", // 指定图片类型
-                    })
-                  ],
-                  alignment: AlignmentType.CENTER,
-                  spacing: {
-                    before: 120,
-                    after: 120,
-                  },
-                })
-              );
-              
-              // 如果有 alt 文本，添加图片说明
-              if (imgElement.alt) {
-                paragraphs.push(
-                  new Paragraph({
-                    children: [
-                      new TextRun({
-                        text: imgElement.alt,
-                        italics: true,
-                        size: 20, // 10pt
-                        font: DOCX_FONT_FAMILY,
-                      }),
-                    ],
-                    alignment: AlignmentType.CENTER,
-                    spacing: {
-                      after: 120,
-                    },
-                  })
-                );
-              }
-            } else {
-              throw new Error(`Failed to fetch image: ${response.status}`);
-            }
-          } catch (error) {
-            if (options.signal?.aborted) throw new Error("CANCELLED");
-            options.warnings?.push(imgElement.alt || imgSrc);
-            console.warn('Failed to embed image:', imgSrc, error);
-            // 如果图片下载失败，使用占位符
-            paragraphs.push(
-              new Paragraph({
-                children: [
-                  new TextRun({
-                    text: t("exportImageUnavailable", imgElement.alt || imgSrc),
-                    italics: true,
-                    size: 22, // 11pt
-                    font: DOCX_FONT_FAMILY,
-                  }),
-                ],
-                alignment: AlignmentType.CENTER,
-                spacing: {
-                  before: 120,
-                  after: 120,
-                },
-              })
-            );
-          }
-          break;
-          
-        case 'blockquote':
-          const quoteText = element.textContent?.trim();
-          if (quoteText) {
-            paragraphs.push(
-              new Paragraph({
-                children: [
-                  new TextRun({
-                    text: quoteText,
-                    italics: true,
-                    size: 22, // 11pt
-                    font: DOCX_FONT_FAMILY,
-                  }),
-                ],
-                spacing: {
-                  before: 120,
-                  after: 120,
-                  line: 360,
-                },
-                indent: {
-                  left: convertInchesToTwip(0.5), // 左缩进
-                  right: convertInchesToTwip(0.5), // 右缩进
-                },
-              })
-            );
-          }
-          break;
-          
-        case 'li':
-          const liText = element.textContent?.trim();
-          if (liText) {
-            paragraphs.push(
-              new Paragraph({
-                children: [
-                  new TextRun({
-                    text: `• ${liText}`,
-                    size: 24, // 12pt
-                    font: DOCX_FONT_FAMILY,
-                  }),
-                ],
-                spacing: {
-                  before: 60,
-                  after: 60,
-                  line: 360,
-                },
-                indent: {
-                  left: convertInchesToTwip(0.25), // 列表缩进
-                },
-              })
-            );
-          }
-          break;
-          
-        default:
-          // 递归处理子节点
-          for (const child of Array.from(element.childNodes)) {
-            await processNode(child);
-          }
-          break;
-      }
-    }
-  };
-
-  // 处理所有子节点
-  for (const child of Array.from(tempDiv.childNodes)) {
-    await processNode(child);
-  }
-
-  return paragraphs;
-}
-
-async function buildPdf(article: ArticleData, options: BuildExportOptions): Promise<Blob> {
-  const pdf = await PDFDocument.create();
-  pdf.registerFontkit(fontkit);
-  
-  let font;
-  let bold;
-  try {
-    const unicodeFontBytes = await loadPdfUnicodeFontBytes();
-    font = await pdf.embedFont(unicodeFontBytes, { subset: true });
-    bold = font;
-  } catch (error) {
-    if (/[^\x00-\x7F]/.test(`${article.title}${article.textContent}`)) throw new Error("PDF_FONT_UNAVAILABLE");
-    console.warn("无法嵌入 Unicode 字体，使用基础字体回退:", error);
-    font = await pdf.embedFont(StandardFonts.Helvetica);
-    bold = await pdf.embedFont(StandardFonts.HelveticaBold);
-  }
-  
-  const margin = 48;
-
-  let page = pdf.addPage();
-  let { width, height } = page.getSize();
-  let cursorY = height - margin;
-
-  const ensureCursor = (lineHeight: number, fontSize: number) => {
-    if (cursorY - fontSize * lineHeight <= margin) {
-      page = pdf.addPage();
-      ({ width, height } = page.getSize());
-      cursorY = height - margin;
-    }
-  };
-
-  // 检查字体是否支持特定字符
-  const canEncodeText = (text: string, targetFont: any): boolean => {
-    try {
-      targetFont.encodeText(text);
-      return true;
-    } catch (error) {
-      return false;
-    }
-  };
-
-  // 过滤或替换不支持的字符
-  const sanitizeText = (text: string, targetFont: any): string => {
-    if (canEncodeText(text, targetFont)) {
-      return text;
-    }
-
-    // 如果整个文本不能编码，尝试逐字符检查并替换
-    let result = '';
-    for (const char of text) {
-      if (canEncodeText(char, targetFont)) {
-        result += char;
-      } else {
-        // 对于不支持的字符，用问号替代或跳过
-        result += '?';
-      }
-    }
-    return result;
-  };
-
-  const drawText = (
-    text: string,
-    options: { fontSize?: number; lineHeight?: number; bold?: boolean } = {}
-  ) => {
-    if (!text.trim()) {
-      cursorY -= (options.fontSize ?? 12) * 0.6;
+  function visit(n: Node) {
+    if (n.nodeType === 3) {
+      line += n.textContent;
       return;
     }
-
-    const fontSize = options.fontSize ?? 12;
-    const lineHeight = options.lineHeight ?? 1.4;
-    const activeFont = options.bold ? bold : font;
-    
-    // 清理文本，确保字体支持
-    const cleanText = sanitizeText(text, activeFont);
-    const availableWidth = width - margin * 2;
-    const lines = wrapTextIntoLines(
-      cleanText,
-      value => activeFont.widthOfTextAtSize(value, fontSize),
-      availableWidth
+    if (!(n instanceof HTMLElement)) return;
+    const block =
+      /^(P|DIV|SECTION|ARTICLE|FIGURE|FIGCAPTION|H[1-6]|BR|PRE|TR|LI|BLOCKQUOTE|UL|OL|TABLE)$/.test(
+        n.tagName,
+      );
+    const prev = level;
+    if (block) flush();
+    if (/^H\d$/.test(n.tagName)) level = Number(n.tagName[1]);
+    if (n instanceof HTMLImageElement) {
+      flush();
+      result.push({ text: "", level: 0, img: n });
+    } else {
+      if (n.tagName === "LI") line += "• ";
+      n.childNodes.forEach(visit);
+      if (/^(TH|TD)$/.test(n.tagName)) line += "    ";
+    }
+    if (block) flush();
+    level = prev;
+  }
+  visit(root);
+  return result;
+}
+export async function convert(root: HTMLElement, format: string, base: string) {
+  const list = blocks(root);
+  if (format === "txt")
+    return new Blob(
+      [
+        list
+          .map((x) => x.text)
+          .filter(Boolean)
+          .join("\n\n"),
+      ],
+      { type: "text/plain;charset=utf-8" },
     );
-
-    for (const line of lines) {
-      ensureCursor(lineHeight, fontSize);
-      page.drawText(line || " ", {
-        x: margin,
-        y: cursorY,
-        size: fontSize,
-        font: activeFont,
-        color: rgb(0.1, 0.1, 0.1)
-      });
-      cursorY -= fontSize * lineHeight;
+  if (format === "md" || format === "zip") {
+    const zip = new JSZip();
+    let i = 0;
+    if (format === "zip")
+      for (const img of root.querySelectorAll("img")) {
+        const path = "images/" + ++i + ".png";
+        zip.file(path, img.src.split(",")[1], { base64: true });
+        img.setAttribute("src", path);
+      }
+    for (const table of root.querySelectorAll("table")) {
+      if (!table.rows.length) table.remove();
+      else if (!table.rows[0].querySelector("th")) {
+        const header = table.createTHead().insertRow();
+        for (const _ of table.querySelectorAll("tbody tr:first-child > td"))
+          header.append(document.createElement("th"));
+      }
     }
-  };
-
-  drawText(article.title, { fontSize: 18, lineHeight: 1.6, bold: true });
-  cursorY -= 6;
-  if (article.byline) {
-    drawText(article.byline, { fontSize: 12, lineHeight: 1.4 });
+    const td = new Turndown({
+      headingStyle: "atx",
+      codeBlockStyle: "fenced",
+    }).use(gfm);
+    td.addRule("preformatted", {
+      filter: "pre",
+      replacement: (_, n) => {
+        const body = n.textContent || "";
+        const fence = "\x60".repeat(
+          Math.max(3, ...(body.match(/\x60+/g) || []).map((x) => x.length + 1)),
+        );
+        return (
+          "\n\n" +
+          fence +
+          "\n" +
+          body.replace(/\n$/, "") +
+          "\n" +
+          fence +
+          "\n\n"
+        );
+      },
+    });
+    td.addRule("picture", {
+      filter: "img",
+      replacement: (_, n) =>
+        "![" +
+        (n as HTMLImageElement).alt.replace(/[\[\]\n]/g, "") +
+        "](" +
+        (n as Element).getAttribute("src") +
+        ")",
+    });
+    const md = td.turndown(root);
+    if (format === "md") return new Blob([md], { type: "text/markdown" });
+    zip.file(base + ".md", md);
+    return zip.generateAsync({ type: "blob" });
   }
-  cursorY -= 10;
-
-  const paragraphs = article.textContent.split(/\n{2,}/);
-  for (const paragraph of paragraphs) {
-    if (options.signal?.aborted) throw new Error("CANCELLED");
-    const trimmed = paragraph.trim();
-    if (!trimmed) continue;
-    drawText(trimmed, { fontSize: 12 });
-    cursorY -= 8;
+  const size = [12, 22, 18, 16, 15, 14, 13];
+  if (format === "docx") {
+    const children: Paragraph[] = [];
+    for (const { text, level, img } of list) {
+      if (img) {
+        await img.decode();
+        const s = Math.min(600 / img.naturalWidth, 850 / img.naturalHeight, 1);
+        children.push(
+          new Paragraph({
+            children: [
+              new ImageRun({
+                type: "png",
+                data: await (await fetch(img.src)).arrayBuffer(),
+                transformation: {
+                  width: img.naturalWidth * s,
+                  height: img.naturalHeight * s,
+                },
+              }),
+            ],
+          }),
+        );
+      } else
+        children.push(
+          new Paragraph({
+            heading: level ? Object.values(HeadingLevel)[level - 1] : undefined,
+            spacing: { line: 360, after: 120 },
+            children: text
+              .split("\n")
+              .map(
+                (value, i) =>
+                  new TextRun({
+                    text: value,
+                    break: i ? 1 : 0,
+                    font: {
+                      ascii: "Microsoft YaHei",
+                      eastAsia: "微软雅黑",
+                      hAnsi: "Microsoft YaHei",
+                    },
+                    size: size[level] * 2,
+                    bold: !!level,
+                    color: "172B36",
+                  }),
+              ),
+          }),
+        );
+    }
+    return Packer.toBlob(new Document({ sections: [{ children }] }));
   }
-
-  if (article.images.length) {
-    cursorY -= 12;
+  const pdf = await PDFDocument.create();
+  pdf.registerFontkit(fontkit);
+  const font = await pdf.embedFont(await loadPdfUnicodeFontBytes(), {
+    subset: true,
+  });
+  let page = pdf.addPage(),
+    y = 790;
+  function room(h: number) {
+    if (y - h < 48) {
+      page = pdf.addPage();
+      y = 790;
+    }
   }
-
-  for (const [index, image] of article.images.entries()) {
-    if (options.signal?.aborted) throw new Error("CANCELLED");
-    try {
-      const response = await fetchImage(image.url, options);
-      if (!response.ok) continue;
-      const arrayBuffer = await response.arrayBuffer();
-      const contentType = response.headers.get("content-type") || "";
-
-      let embedded;
-      const lowerUrl = image.url.toLowerCase();
-      if (contentType.includes("png") || lowerUrl.endsWith(".png")) {
-        embedded = await pdf.embedPng(arrayBuffer);
-      } else {
-        embedded = await pdf.embedJpg(arrayBuffer);
-      }
-
-      const imageWidth = embedded.width;
-      const imageHeight = embedded.height;
-      const maxWidth = width - margin * 2;
-      const maxHeight = height - margin * 2;
-      const scale = Math.min(maxWidth / imageWidth, maxHeight / imageHeight, 1);
-      const drawWidth = imageWidth * scale;
-      const drawHeight = imageHeight * scale;
-
-      if (cursorY - drawHeight < margin) {
-        page = pdf.addPage();
-        ({ width, height } = page.getSize());
-        cursorY = height - margin;
-      }
-
-      page.drawImage(embedded, {
-        x: margin,
-        y: cursorY - drawHeight,
-        width: drawWidth,
-        height: drawHeight
-      });
-      cursorY -= drawHeight + 12;
-
-      if (image.alt) {
-        drawText(t("exportImageCaption", [String(index + 1), image.alt]), {
-          fontSize: 11,
-          lineHeight: 1.3
+  const widths = new Map<string, number>();
+  function measure(s: string) {
+    let w = 0;
+    for (const c of s) {
+      if (!widths.has(c)) widths.set(c, font.widthOfTextAtSize(c, 1));
+      w += widths.get(c)!;
+    }
+    return w;
+  }
+  for (const { text, level, img } of list) {
+    if (img) {
+      const p = await pdf.embedPng(img.src);
+      const s = Math.min(498 / p.width, 724 / p.height, 1);
+      room(p.height * s);
+      y -= p.height * s;
+      page.drawImage(p, { x: 48, y, width: p.width * s, height: p.height * s });
+    } else {
+      const pt = size[level];
+      for (const line of wrapTextIntoLines(
+        text.replace(/\t/g, "    "),
+        (s) => measure(s) * pt,
+        498,
+      )) {
+        room(pt * 1.5);
+        page.drawText(line, {
+          x: 48,
+          y: y - pt,
+          font,
+          size: pt,
+          color: rgb(0.08, 0.14, 0.18),
         });
-        cursorY -= 6;
+        y -= pt * 1.5;
       }
-    } catch (error) {
-      if (options.signal?.aborted) throw new Error("CANCELLED");
-      options.warnings?.push(image.alt || image.url);
-      console.warn("图片写入 PDF 失败", image.url, error);
     }
+    y -= 8;
   }
-
-  const pdfBytes = await pdf.save();
-  return new Blob([new Uint8Array(pdfBytes)], { type: "application/pdf" });
+  return new Blob([new Uint8Array(await pdf.save())], {
+    type: "application/pdf",
+  });
 }

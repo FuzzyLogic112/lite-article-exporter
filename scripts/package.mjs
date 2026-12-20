@@ -13,7 +13,7 @@ async function getPackageName() {
   const packageJsonPath = path.join(projectRoot, 'package.json');
   const packageJson = JSON.parse(await fs.readFile(packageJsonPath, 'utf8'));
   const suffix = target === 'edge' ? '-edge' : '';
-  return `lite-article-exporter-${packageJson.version}${suffix}.zip`;
+  return `CleanPage-${packageJson.version}${suffix}.zip`;
 }
 
 async function createPackage() {

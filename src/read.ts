@@ -14,7 +14,36 @@ function read() {
         el.selectionStart ?? 0,
         el.selectionEnd ?? 0,
       );
-    } else if (s?.rangeCount) copy.body.append(s.getRangeAt(0).cloneContents());
+    } else if (s?.rangeCount) {
+      const range = s.getRangeAt(0);
+      const parent = range.commonAncestorContainer;
+      const anchor = (
+        parent instanceof Element ? parent : parent.parentElement
+      )?.closest("a[href]");
+      const selection = range.cloneContents();
+      // cloneContents drops the ancestor link when both endpoints are inside it.
+      if (anchor) {
+        const link = anchor.cloneNode(false);
+        link.appendChild(selection);
+        copy.body.append(link);
+      } else copy.body.append(selection);
+    }
+  }
+  for (const a of copy.querySelectorAll("a[href]")) {
+    const raw = a.getAttribute("href")!.trim();
+    try {
+      const url = new URL(raw, document.baseURI);
+      if (
+        raw &&
+        ["http:", "https:", "mailto:", "tel:"].includes(url.protocol)
+      ) {
+        a.setAttribute("href", url.href);
+        continue;
+      }
+    } catch {
+      /* Keep the label of malformed links. */
+    }
+    a.removeAttribute("href");
   }
   for (const img of copy.images) {
     const src =

@@ -124,7 +124,7 @@ async function init() {
       first.tagName !== "H1"
     ) {
       const h = document.createElement("h1");
-      h.textContent = title;
+      h.append(...first.childNodes);
       first.replaceWith(h);
     }
     if (

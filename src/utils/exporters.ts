@@ -1,7 +1,8 @@
 import fontkit from "@pdf-lib/fontkit";
-import { PDFDocument, rgb } from "pdf-lib";
+import { PDFDocument, PDFString, rgb } from "pdf-lib";
 import {
   Document,
+  ExternalHyperlink,
   Packer,
   Paragraph,
   TextRun,
@@ -55,43 +56,29 @@ function tokenizeForLineWrap(
   return tokens;
 }
 
-function wrapTextIntoLines(
-  text: string,
-  measureWidth: (value: string) => number,
-  maxWidth: number,
-): string[] {
-  const rawLines = text.replace(/\r\n?/g, "\n").split("\n");
-  const lines: string[] = [];
+type Run = { text: string; href?: string };
 
-  for (const rawLine of rawLines) {
-    if (rawLine.length === 0) {
-      lines.push("");
-      continue;
-    }
-
-    const tokens = tokenizeForLineWrap(rawLine, measureWidth, maxWidth);
-    let currentLine = "";
-
-    for (const token of tokens) {
-      const candidateLine = currentLine ? `${currentLine}${token}` : token;
-      if (currentLine && measureWidth(candidateLine) > maxWidth) {
-        lines.push(currentLine.replace(/\s+$/u, ""));
-        currentLine = /^\s+$/u.test(token) ? "" : token;
-        continue;
+function wrapRuns(runs: Run[], measure: (s: string) => number, max: number) {
+  const lines: Run[][] = [[]];
+  let width = 0;
+  for (const { text, href } of runs) {
+    for (const token of tokenizeForLineWrap(text, measure, max)) {
+      for (const part of token.split(/(\n)/)) {
+        if (!part) continue;
+        const w = measure(part);
+        if (part === "\n" || (width && width + w > max)) {
+          lines.push([]);
+          width = 0;
+          if (!part.trim()) continue;
+        }
+        const row = lines[lines.length - 1];
+        const last = row[row.length - 1];
+        if (last && last.href === href) last.text += part;
+        else row.push({ text: part, href });
+        width += w;
       }
-
-      if (!currentLine && measureWidth(token) > maxWidth) {
-        lines.push(token);
-        currentLine = "";
-        continue;
-      }
-
-      currentLine = candidateLine;
     }
-
-    lines.push(currentLine.replace(/\s+$/u, ""));
   }
-
   return lines;
 }
 
@@ -100,17 +87,37 @@ import Turndown from "turndown";
 import { gfm } from "turndown-plugin-gfm";
 
 function blocks(root: HTMLElement) {
-  const result: { text: string; level: number; img?: HTMLImageElement }[] = [];
-  let line = "",
+  const result: {
+    text: string;
+    runs: Run[];
+    level: number;
+    img?: HTMLImageElement;
+    href?: string;
+  }[] = [];
+  let runs: Run[] = [],
     level = 0;
   function flush() {
-    if (line.trim()) result.push({ text: line.trim(), level });
-    line = "";
+    const text = runs
+      .map((r) => r.text)
+      .join("")
+      .trim();
+    if (text) {
+      while (!runs[0].text.trim()) runs.shift();
+      while (!runs[runs.length - 1].text.trim()) runs.pop();
+      runs[0].text = runs[0].text.trimStart();
+      runs[runs.length - 1].text = runs[runs.length - 1].text.trimEnd();
+      result.push({ text, runs, level });
+    }
+    runs = [];
   }
-  function visit(n: Node) {
+  function visit(n: Node, href?: string) {
     if (n.nodeType === 3) {
-      line += n.textContent;
+      runs.push({ text: (n.textContent || "").replace(/\r\n?/g, "\n"), href });
       return;
+    }
+    if (n instanceof HTMLAnchorElement) {
+      const url = n.getAttribute("href");
+      href = url && /^(https?:\/\/|mailto:|tel:)/i.test(url) ? url : undefined;
     }
     if (!(n instanceof HTMLElement)) return;
     const block =
@@ -122,11 +129,11 @@ function blocks(root: HTMLElement) {
     if (/^H\d$/.test(n.tagName)) level = Number(n.tagName[1]);
     if (n instanceof HTMLImageElement) {
       flush();
-      result.push({ text: "", level: 0, img: n });
+      result.push({ text: "", runs: [], level: 0, img: n, href });
     } else {
-      if (n.tagName === "LI") line += "• ";
-      n.childNodes.forEach(visit);
-      if (/^(TH|TD)$/.test(n.tagName)) line += "    ";
+      if (n.tagName === "LI") runs.push({ text: "• " });
+      n.childNodes.forEach((child) => visit(child, href));
+      if (/^(TH|TD)$/.test(n.tagName)) runs.push({ text: "    " });
     }
     if (block) flush();
     level = prev;
@@ -201,22 +208,28 @@ export async function convert(root: HTMLElement, format: string, base: string) {
   }
   const size = [12, 22, 18, 16, 15, 14, 13];
   if (format === "docx") {
+    function linked(run: TextRun | ImageRun, link?: string) {
+      return link ? new ExternalHyperlink({ link, children: [run] }) : run;
+    }
     const children: Paragraph[] = [];
-    for (const { text, level, img } of list) {
+    for (const { runs, level, img, href } of list) {
       if (img) {
         await img.decode();
         const s = Math.min(600 / img.naturalWidth, 850 / img.naturalHeight, 1);
         children.push(
           new Paragraph({
             children: [
-              new ImageRun({
-                type: "png",
-                data: await (await fetch(img.src)).arrayBuffer(),
-                transformation: {
-                  width: img.naturalWidth * s,
-                  height: img.naturalHeight * s,
-                },
-              }),
+              linked(
+                new ImageRun({
+                  type: "png",
+                  data: await (await fetch(img.src)).arrayBuffer(),
+                  transformation: {
+                    width: img.naturalWidth * s,
+                    height: img.naturalHeight * s,
+                  },
+                }),
+                href,
+              ),
             ],
           }),
         );
@@ -225,12 +238,11 @@ export async function convert(root: HTMLElement, format: string, base: string) {
           new Paragraph({
             heading: level ? Object.values(HeadingLevel)[level - 1] : undefined,
             spacing: { line: 360, after: 120 },
-            children: text
-              .split("\n")
-              .map(
-                (value, i) =>
+            children: runs.flatMap((run) =>
+              run.text.split("\n").map((text, i) =>
+                linked(
                   new TextRun({
-                    text: value,
+                    text,
                     break: i ? 1 : 0,
                     font: {
                       ascii: "Microsoft YaHei",
@@ -239,9 +251,13 @@ export async function convert(root: HTMLElement, format: string, base: string) {
                     },
                     size: size[level] * 2,
                     bold: !!level,
-                    color: "172B36",
+                    color: run.href ? "155CAD" : "172B36",
+                    underline: run.href ? {} : undefined,
                   }),
+                  run.href,
+                ),
               ),
+            ),
           }),
         );
     }
@@ -260,6 +276,26 @@ export async function convert(root: HTMLElement, format: string, base: string) {
       y = 790;
     }
   }
+  function annotate(
+    uri: string,
+    x: number,
+    bottom: number,
+    w: number,
+    h: number,
+  ) {
+    const annotation = pdf.context.obj({
+      Type: "Annot",
+      Subtype: "Link",
+      Rect: [x, bottom, x + w, bottom + h],
+      Border: [0, 0, 0],
+      A: {
+        Type: "Action",
+        S: "URI",
+        URI: PDFString.of(uri.replace(/[()\\]/g, "\\$&")),
+      },
+    });
+    page.node.addAnnot(pdf.context.register(annotation));
+  }
   const widths = new Map<string, number>();
   function measure(s: string) {
     let w = 0;
@@ -269,28 +305,40 @@ export async function convert(root: HTMLElement, format: string, base: string) {
     }
     return w;
   }
-  for (const { text, level, img } of list) {
+  for (const { runs, level, img, href } of list) {
     if (img) {
       const p = await pdf.embedPng(img.src);
       const s = Math.min(498 / p.width, 724 / p.height, 1);
       room(p.height * s);
       y -= p.height * s;
+      if (href) annotate(href, 48, y, p.width * s, p.height * s);
       page.drawImage(p, { x: 48, y, width: p.width * s, height: p.height * s });
     } else {
       const pt = size[level];
-      for (const line of wrapTextIntoLines(
-        text.replace(/\t/g, "    "),
-        (s) => measure(s) * pt,
-        498,
-      )) {
+      const segments = runs.map((r) => ({
+        ...r,
+        text: r.text.replace(/\t/g, "    "),
+      }));
+      for (const row of wrapRuns(segments, (s) => measure(s) * pt, 498)) {
         room(pt * 1.5);
-        page.drawText(line, {
-          x: 48,
-          y: y - pt,
-          font,
-          size: pt,
-          color: rgb(0.08, 0.14, 0.18),
-        });
+        let x = 48;
+        for (const run of row) {
+          const color = run.href
+            ? rgb(0.08, 0.36, 0.68)
+            : rgb(0.08, 0.14, 0.18);
+          page.drawText(run.text, { x, y: y - pt, font, size: pt, color });
+          const w = measure(run.text) * pt;
+          if (run.href && w) {
+            annotate(run.href, x, y - pt * 1.25, w, pt * 1.25);
+            page.drawLine({
+              start: { x, y: y - pt - 2 },
+              end: { x: x + w, y: y - pt - 2 },
+              color,
+              thickness: 0.6,
+            });
+          }
+          x += w;
+        }
         y -= pt * 1.5;
       }
     }

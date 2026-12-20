@@ -2,6 +2,7 @@ import { shot } from "./store.mjs";
 import { chromium } from "playwright";
 import path from "node:path";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { PDFDocument, PDFName } from "pdf-lib";
 import JSZip from "jszip";
 import assert from "node:assert/strict";
 const channel = process.argv[2] || "chrome";
@@ -34,7 +35,7 @@ try {
     await c.route("http://localhost:7788/**", (r) =>
       r.fulfill({
         contentType: "text/html",
-        body: '<!doctype html><meta charset=utf-8><title>森林与河流</title><article><h1>森林与河流</h1><p>清晨的河谷里，雾气沿着树梢缓缓升起。沿溪向上走，能看见流水在岩石之间留下的痕迹。</p><h2>沿着林间小径</h2><p>雨水穿过枝叶，汇聚在林下的苔藓与落叶之间。这些细小的水流顺着坡地流向溪谷，最终汇入河流。</p><p>相关阅读 · 更多徒步路线</p><p><img data-src="http://127.0.0.1:7789/image.png"></p><pre><code>const river = 123;</code></pre><table><tr><th>Site</th><th>Flow</th></tr><tr><td>West</td><td>12</td></tr></table></article>',
+        body: '<!doctype html><meta charset=utf-8><title>森林与河流</title><article><h1>森林与河流</h1><p><a href="https://example.org/a(b)?a=1&amp;x=2"><b>作品集</b></a>及<a href="/signup">报名入口</a>和<a href="javascript:alert(1)">非法</a>。清晨的河谷里，雾气沿着树梢缓缓升起。沿溪向上走，能看见流水在岩石之间留下的痕迹。</p><h2>沿着林间小径</h2><p>雨水穿过枝叶，汇聚在林下的苔藓与落叶之间。这些细小的水流顺着坡地流向溪谷，最终汇入河流。</p><p>相关阅读 · 更多徒步路线</p><p><a href="https://example.org/photo"><img data-src="http://127.0.0.1:7789/image.png"></a></p><pre><code>const river = 123;</code></pre><table><tr><th>Site</th><th>Flow</th></tr><tr><td>West</td><td>12</td></tr></table></article>',
       }),
     );
     await c.route("http://127.0.0.1:7789/**", (r) =>
@@ -122,7 +123,17 @@ try {
     console.log(
       Object.keys(doc.files).filter((f) => f.startsWith("word/media")),
     );
-    await save("pdf");
+    const rels = await doc.file("word/_rels/document.xml.rels").async("string");
+    const xml = await doc.file("word/document.xml").async("string");
+    const expected = ["https://example.org/a(b)?a=1&x=2", "http://localhost:7788/signup","https://example.org/photo"];
+    assert.equal(xml.match(/<w:hyperlink /g)?.length, 3);
+    for (const link of expected) assert(rels.includes(link.replace("&","&amp;")),link);
+    const pdf = await PDFDocument.load(await save("pdf"));
+    const targets = pdf.getPages().flatMap(page =>
+      (page.node.Annots()?.asArray() ?? []).map(ref =>
+        pdf.context.lookup(ref).lookup(PDFName.of("A")).lookup(PDFName.of("URI")).decodeText()));
+    assert.deepEqual(targets,expected);
+    console.log("Hyperlinks OK", targets);
     const md = String(await save("md"));
     console.log(md.slice(-115));
     assert(
@@ -156,6 +167,19 @@ try {
     })
     assert(last)
     assert(String(await readFile(last)).includes("森林与河流"));
+    await p.evaluate(() => {
+      const range = document.createRange();
+      const label = document.querySelector("a b").firstChild;
+      range.setStart(label, 0);
+      range.setEnd(label, 2);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+    });
+    await q.reload();
+    await q.waitForSelector("#go:enabled");
+    assert.equal(await q.locator("article a").getAttribute("href"),expected[0]);
+    const selectedDoc = await JSZip.loadAsync(await save("docx","selected.docx"));
+    assert((await selectedDoc.file("word/_rels/document.xml.rels").async("string")).includes("example.org/a(b)"));
     await q.evaluate(() => chrome.runtime.openOptionsPage());
     await q.waitForTimeout(600);
     const settings = c.pages().find((page) => page.url().includes("?settings"));

@@ -2,7 +2,7 @@
 
 把网页正文或一段选文保存为 **Word、PDF、Markdown 或 TXT**。导出前可逐段删改，图片随文保存。支持 Edge 和 Chrome，中英文界面，无需账号。
 
-[下载 v1.2.0 安装包](https://github.com/FuzzyLogic112/lite-article-exporter/releases/download/v1.2.0/CleanPage-1.2.0.zip) · [安装步骤](#安装) · [隐私说明](#隐私) · [验收记录](验收.md) · [MIT 许可](LICENSE)
+[项目官网](https://fuzzylogic112.github.io/lite-article-exporter/) · [下载 v1.2.0 安装包](https://github.com/FuzzyLogic112/lite-article-exporter/releases/download/v1.2.0/CleanPage-1.2.0.zip) · [安装步骤](#安装) · [隐私说明](#隐私) · [验收记录](验收.md) · [MIT 许可](LICENSE)
 
 ![净页正文预览窗口，右侧的删除按钮可以去掉不需要的段落](store/01.png)
 

@@ -156,6 +156,15 @@ try {
     await q.waitForSelector("#go:enabled");
     assert.equal(String(await save("txt", "selected.txt")), "沿着林间小径");
     if (process.env.SHOTS) await shot(q, 3);
+    const downloadCount = () =>
+      q.evaluate(async () => (await chrome.downloads.search({})).length);
+    const beforeTrim = await downloadCount();
+    await q.locator("article button").click();
+    await q.locator("#go").click();
+    await q.waitForSelector("#go:enabled");
+    assert.equal(await downloadCount(), beforeTrim, "empty preview must not download");
+    await q.locator("#undo").click();
+    assert((await q.locator("article").innerText()).includes("沿着林间小径"));
     const quick = await c.newPage()
     await quick.goto(q.url().replace("mode=selection", "mode=quick"))
     const last=await quick.evaluate(async()=>{
@@ -175,8 +184,10 @@ try {
       getSelection().removeAllRanges();
       getSelection().addRange(range);
     });
+    await q.evaluate(() => chrome.storage.local.set({ format: "obsolete" }));
     await q.reload();
     await q.waitForSelector("#go:enabled");
+    assert.equal(await q.locator("select").inputValue(), "docx");
     assert.equal(await q.locator("article a").getAttribute("href"),expected[0]);
     const selectedDoc = await JSZip.loadAsync(await save("docx","selected.docx"));
     assert((await selectedDoc.file("word/_rels/document.xml.rels").async("string")).includes("example.org/a(b)"));

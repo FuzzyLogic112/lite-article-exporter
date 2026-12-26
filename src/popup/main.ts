@@ -82,7 +82,8 @@ function trim() {
 async function init() {
   const pref = await chrome.storage.local.get(["en", "format"]);
   en = !!pref.en;
-  format.value = pref.format || "docx";
+  format.value = pref.format;
+  if (!format.value) format.value = "docx";
   labels();
   if (settings) {
     document.body.className = "settings";
@@ -178,6 +179,12 @@ go.onclick = async () => {
     const root = article.cloneNode(true) as HTMLElement;
     root.querySelectorAll("[hidden],button").forEach((n) => n.remove());
     const images = root.querySelectorAll("img");
+    if (!root.textContent?.trim() && (ext === "txt" || !images.length)) {
+      status.textContent = images.length
+        ? t("图片无法导出为纯文本，请更换格式。", "Choose another format to export images.")
+        : t("没有可导出的内容，请撤销删除。", "Nothing to export. Undo a deletion.");
+      return;
+    }
     let failed = 0,
       i = 0;
     if (ext !== "txt")

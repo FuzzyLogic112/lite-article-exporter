@@ -1,5 +1,6 @@
 name: Verify extension
 on:
+  workflow_dispatch:
   push:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
